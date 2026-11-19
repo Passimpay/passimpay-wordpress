@@ -1,5 +1,7 @@
-1. Install plugin passimpay.io.zip to Wordpress and make it active.
+1. Install passimpay_wordpress.zip through WordPress > Plugins > Add New > Upload Plugin, then activate it. When updating, replace the existing plugin.
+2. Open WooCommerce > Settings > Payments > Passimpay Payment Gateway. Enter the Platform ID and API Key from your PassimPay platform and select the payment mode.
+3. Set the platform Notification URL to https://shop.example/?wc-api=passimpay, using your WordPress domain and installation subdirectory.
+4. Save settings and complete a test order in the selected payment mode. See UPGRADE.md for currency requirements and update instructions.
 
-2. Go to Woocommerce settings page, Select tab payments and click to "Passimpay Payment Gateway" link.
-	Fill all settings fields. https://vvww.info/images/paspay/WooCommerce.jpg
-
+Account: https://account.passimpay.io/
+Support: https://passimpay.io/en/contacts

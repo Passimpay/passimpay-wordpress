@@ -4,7 +4,7 @@
  * Plugin URI: https://passimpay.io/
  * Description: Accept cryptocurrency payments via Passimpay.
  * Author: PassimPay
- * Version: 2.0.3
+ * Version: 2.0.4
  * Requires at least: 6.0
  * Requires PHP: 7.4
  */
@@ -41,7 +41,7 @@ function passimpay_remote_post( $url, $body_query, $is_json = false, $headers = 
         'timeout'     => 30, // Увеличим таймаут
         'body'        => $body,
         'headers'     => $headers,
-        'redirection' => 5,
+        'redirection' => 0,
         'httpversion' => '1.1',
         'user-agent'  => 'WooCommerce/' . WC()->version . '; ' . get_site_url()
     );
@@ -67,16 +67,39 @@ function passimpay_api_get_currencies( $platform_id, $secret_key ) {
     if ( empty( $platform_id ) || empty( $secret_key ) ) {
         return array( 'list' => array() );
     }
-    $url       = 'https://api.passimpay.io/currencies';
-    $payload   = http_build_query( array( 'platform_id' => $platform_id ) );
-    $hash      = hash_hmac( 'sha256', $payload, $secret_key );
-    $post_data = http_build_query( array( 'platform_id' => $platform_id, 'hash' => $hash ) );
-    $result    = passimpay_remote_post( $url, $post_data );
-    if ( is_wp_error( $result ) ) {
+    $platform_id = filter_var( $platform_id, FILTER_VALIDATE_INT, array( 'options' => array( 'min_range' => 1 ) ) );
+    if ( $platform_id === false || ! is_string( $secret_key ) ) {
+        return array( 'list' => array() );
+    }
+    $payload = json_encode( array( 'platformId' => $platform_id ) );
+    $signature = hash_hmac( 'sha256', $platform_id . ';' . $payload . ';' . $secret_key, $secret_key );
+    $result = wp_remote_post( 'https://api.passimpay.io/v2/currencies', array(
+        'timeout' => 30,
+        'body' => $payload,
+        'headers' => array( 'Content-Type' => 'application/json', 'x-signature' => $signature ),
+        'redirection' => 0,
+    ) );
+    if ( is_wp_error( $result ) || wp_remote_retrieve_response_code( $result ) !== 200 ) {
         return array( 'list' => array() );
     }
     $json = json_decode( wp_remote_retrieve_body( $result ), true );
-    return is_array( $json ) ? $json : array( 'list' => array() );
+    if ( ! is_array( $json ) || ! isset( $json['result'], $json['list'] ) || $json['result'] !== 1 || ! is_array( $json['list'] ) ) {
+        return array( 'list' => array() );
+    }
+    foreach ( $json['list'] as $index => $currency ) {
+        if ( ! is_array( $currency ) || ! isset( $currency['id'], $currency['name'], $currency['currency'], $currency['network'], $currency['rateUsd'] ) ||
+             ! is_int( $currency['id'] ) || $currency['id'] <= 0 ||
+             ! is_string( $currency['name'] ) || ! is_string( $currency['currency'] ) || ! is_string( $currency['network'] ) ||
+             ! is_string( $currency['rateUsd'] ) || ! preg_match( '/^[0-9]+(?:\.[0-9]+)?$/D', $currency['rateUsd'] ) ||
+             ! is_finite( (float) $currency['rateUsd'] ) || (float) $currency['rateUsd'] <= 0 ) {
+            return array( 'list' => array() );
+        }
+        // Сохраняем внутренний формат для расчётов, метаданных заказа и Checkout Blocks.
+        $json['list'][$index]['rate_usd'] = $currency['rateUsd'];
+        $json['list'][$index]['platform'] = $currency['network'];
+        unset( $json['list'][$index]['rateUsd'], $json['list'][$index]['network'] );
+    }
+    return $json;
 }
 
 
@@ -307,15 +330,27 @@ add_action( 'plugins_loaded', function() {
 
                 $cost = $amount_for_calc / floatval( $c['rate_usd'] ?: 1 );
 
+                $platform_id = filter_var( $this->platform_id, FILTER_VALIDATE_INT, array( 'options' => array( 'min_range' => 1 ) ) );
+                $payment_id_value = filter_var( $payment_id, FILTER_VALIDATE_INT, array( 'options' => array( 'min_range' => 1 ) ) );
+                if ( $platform_id === false || $payment_id_value === false ) {
+                    wc_add_notice( 'Invalid Passimpay platform or currency.', 'error' );
+                    return;
+                }
                 $data = array(
-                    'paymentId'  => $payment_id,
-                    'platformId' => $this->platform_id,  
+                    'paymentId'  => $payment_id_value,
+                    'platformId' => $platform_id,
                     'orderId'    => strval($order_id),
                 );
-                $payload       = http_build_query( $data );
-                $data['hash']  = hash_hmac( 'sha256', $payload, $this->secret_key );
-                $post_data     = http_build_query( $data );
-                $result        = passimpay_remote_post( 'https://api.passimpay.io/getpaymentwallet', $post_data );
+                $payload = json_encode( $data );
+                $signature = hash_hmac( 'sha256', $platform_id . ';' . $payload . ';' . $this->secret_key, $this->secret_key );
+                $result = wp_remote_post( 'https://api.passimpay.io/v2/address', array(
+                    'timeout' => 30,
+                    'body' => $payload,
+                    'headers' => array( 'Content-Type' => 'application/json', 'x-signature' => $signature ),
+                    'redirection' => 0,
+                    'httpversion' => '1.1',
+                    'user-agent' => 'WooCommerce/' . WC()->version . '; ' . get_site_url(),
+                ) );
 
                 if ( is_wp_error( $result ) ) {
                     wc_add_notice( 'Passimpay error: '.$result->get_error_message(), 'error' );
@@ -323,7 +358,10 @@ add_action( 'plugins_loaded', function() {
                 }
                 $json = json_decode( wp_remote_retrieve_body( $result ), true );
 
-                if ( ! empty( $json['result'] ) && ! empty( $json['address'] ) ) {
+                if ( wp_remote_retrieve_response_code( $result ) === 200 && isset( $json['result'], $json['address'] ) &&
+                     $json['result'] === 1 && is_string( $json['address'] ) && $json['address'] !== '' &&
+                     strlen( $json['address'] ) <= 512 && ! preg_match( '/[\x00-\x20\x7f]/', $json['address'] ) &&
+                     ( ! isset( $json['destinationTag'] ) || ( is_int( $json['destinationTag'] ) && $json['destinationTag'] >= 0 && $json['destinationTag'] <= 4294967295 ) ) ) {
                     $meta = array(
                         'amount'      => $cost,
                         'amount_shop' => $order_total,
@@ -334,6 +372,9 @@ add_action( 'plugins_loaded', function() {
                         'payment_id'  => $payment_id,
                     );
                     
+                    if ( isset( $json['destinationTag'] ) ) {
+                        $meta['destinationTag'] = $json['destinationTag'];
+                    }
                     error_log('Passimpay Mode 1 - Saving Meta Data: ' . print_r($meta, true));
                     update_post_meta( $order_id, '_passimpay', $meta );
 
@@ -345,8 +386,8 @@ add_action( 'plugins_loaded', function() {
                         'redirect' => $this->get_return_url( $order ),
                     );
                 } else {
-                    $msg = isset( $json['message'] ) ? $json['message'] : 'Unknown error';
-                    wc_add_notice( 'Error in payment process! '.$msg, 'error' );
+                    $msg = isset( $json['message'] ) && is_string( $json['message'] ) ? $json['message'] : 'Unknown error';
+                    wc_add_notice( 'Error in payment process! '.esc_html( $msg ), 'error' );
                     return;
                 }
 
@@ -418,7 +459,10 @@ add_action( 'plugins_loaded', function() {
 
                 $json = json_decode( $response_body, true );
                 
-                if ( isset( $json['result'] ) && intval( $json['result'] ) === 1 && ! empty( $json['url'] ) ) {
+                if ( $response_code === 200 && is_array( $json ) && isset( $json['result'], $json['url'] ) && $json['result'] === 1 &&
+                     is_string( $json['url'] ) && strlen( $json['url'] ) <= 2048 && filter_var( $json['url'], FILTER_VALIDATE_URL ) &&
+                     wp_parse_url( $json['url'], PHP_URL_SCHEME ) === 'https' && wp_parse_url( $json['url'], PHP_URL_USER ) === null &&
+                     wp_parse_url( $json['url'], PHP_URL_PASS ) === null ) {
                     if (defined('WP_DEBUG') && WP_DEBUG) {
                         wc_add_notice('🔧 DEBUG: Success! Redirecting to: ' . $json['url'], 'success');
                     }
@@ -436,7 +480,7 @@ add_action( 'plugins_loaded', function() {
 
                     return array( 'result' => 'success', 'redirect' => $json['url'] );
                 } else {
-                    $msg = isset( $json['message'] ) ? $json['message'] : 'Unknown error';
+                    $msg = isset( $json['message'] ) && is_string( $json['message'] ) ? $json['message'] : 'Unknown error';
                     $full_error = 'Error in payment process: ' . $msg;
                     
                     // Детальная информация об ошибке
@@ -447,7 +491,7 @@ add_action( 'plugins_loaded', function() {
                         }
                     }
                     
-                    wc_add_notice( $full_error, 'error' );
+                    wc_add_notice( esc_html( $full_error ), 'error' );
                     return;
                 }
             }
@@ -475,7 +519,7 @@ add_action( 'plugins_loaded', function() {
                     'x-signature'  => $signature,
                     'Content-Type' => 'application/json',
                 ),
-                'redirection' => 5,
+                'redirection' => 0,
                 'httpversion' => '1.1',
             ));
             
@@ -493,6 +537,12 @@ add_action( 'plugins_loaded', function() {
             $json = json_decode($response_body, true);
             error_log('Passimpay Status Response: ' . print_r($json, true));
             
+            if ( $response_code !== 200 || ! is_array( $json ) || ! isset( $json['result'], $json['status'], $json['amountPaid'], $json['currency'] ) ||
+                 $json['result'] !== 1 || ! in_array( $json['status'], array( 'paid', 'wait', 'error' ), true ) ||
+                 ! is_string( $json['amountPaid'] ) || ! preg_match( '/^[0-9]+(?:\.[0-9]+)?$/D', $json['amountPaid'] ) ||
+                 ! is_string( $json['currency'] ) || ! preg_match( '/^[A-Z]{3}$/D', $json['currency'] ) ) {
+                return false;
+            }
             return $json;
         }
 
@@ -503,6 +553,13 @@ add_action( 'plugins_loaded', function() {
             $is_v2_webhook = is_array( $json_data ) && isset( $json_data['platformId'] );
 
             if ( $is_v2_webhook ) {
+                if ( ! isset( $json_data['type'], $json_data['paymentId'], $json_data['amount'], $json_data['txhash'], $json_data['addressFrom'], $json_data['addressTo'] ) ||
+                     $json_data['type'] !== 'deposit' || ! is_string( $json_data['amount'] ) ||
+                     ! preg_match( '/^[0-9]+(?:\.[0-9]+)?$/D', $json_data['amount'] ) ||
+                     ( isset( $json_data['destinationTag'] ) && ( ! is_int( $json_data['destinationTag'] ) || $json_data['destinationTag'] < 0 || $json_data['destinationTag'] > 4294967295 ) ) ) {
+                    status_header( 400 );
+                    exit( 'Invalid deposit notification' );
+                }
                 // Не преобразуем некорректные идентификаторы в номера существующих заказов.
                 $order_id_value = isset( $json_data['orderId'] ) ? $json_data['orderId'] : null;
                 if ( ! is_int( $json_data['platformId'] ) || $json_data['platformId'] <= 0 ||
@@ -514,7 +571,7 @@ add_action( 'plugins_loaded', function() {
                 }
 
                 foreach ( array( 'amount', 'txhash', 'addressFrom', 'addressTo', 'feeService' ) as $field ) {
-                    if ( array_key_exists( $field, $json_data ) && ! is_string( $json_data[ $field ] ) ) {
+                    if ( array_key_exists( $field, $json_data ) && ( ! is_string( $json_data[ $field ] ) || strlen( $json_data[ $field ] ) > 512 ) ) {
                         status_header( 400 );
                         exit( 'Invalid webhook field' );
                     }
@@ -609,6 +666,16 @@ add_action( 'plugins_loaded', function() {
                 exit('Order ID missing');
             }
             
+            global $wpdb;
+            $lock = 'passimpay_wc_' . md5( $wpdb->prefix . ':' . $order_id );
+            if ( (int) $wpdb->get_var( $wpdb->prepare( 'SELECT GET_LOCK(%s, 0)', $lock ) ) !== 1 ) {
+                status_header( 503 );
+                exit( 'Payment is being processed' );
+            }
+            // Уведомления одного заказа обрабатываются последовательно, без новых таблиц.
+            register_shutdown_function( function () use ( $wpdb, $lock ) {
+                $wpdb->get_var( $wpdb->prepare( 'SELECT RELEASE_LOCK(%s)', $lock ) );
+            } );
             $order = wc_get_order($order_id);
             if (!$order) {
                 error_log('Passimpay Error: Order not found - ' . $order_id);
@@ -621,6 +688,24 @@ add_action( 'plugins_loaded', function() {
                 exit( 'Payment method mismatch' );
             }
 
+            $meta = get_post_meta( $order_id, '_passimpay', true );
+            if ( is_array( $meta ) && isset( $meta['mode'] ) && (int) $meta['mode'] === 1 ) {
+                $tag = $is_v2_webhook && isset( $json_data['destinationTag'] ) ? $json_data['destinationTag'] : null;
+                $expected_tag = isset( $meta['destinationTag'] ) ? $meta['destinationTag'] : null;
+                if ( ! isset( $meta['payment_id'], $meta['address'] ) ||
+                     (string) $data['payment_id'] !== (string) $meta['payment_id'] || $data['address_to'] !== $meta['address'] ||
+                     $tag !== $expected_tag ) {
+                    status_header( 400 );
+                    exit( 'Payment details mismatch' );
+                }
+            }
+
+            // Ошибка API не подтверждает доставку и не создаёт повторные заметки.
+            $status_response = $this->check_order_status($order_id);
+            if ( $status_response === false ) {
+                status_header( 503 );
+                exit( 'Cannot verify payment status' );
+            }
             $transaction_msg = sprintf(
                 'Passimpay transaction: %s, tx: %s, from: %s to: %s',
                 $data['amount'],
@@ -628,13 +713,9 @@ add_action( 'plugins_loaded', function() {
                 $data['address_from'],
                 $data['address_to']
             );
-            $order->add_order_note($transaction_msg);
+            $this->add_payment_note($order, $transaction_msg);
             
-            // Проверяем статус заказа через API Passimpay
-            $status_response = $this->check_order_status($order_id);
-            error_log('Passimpay API Status Response: ' . print_r($status_response, true));
-            
-            if ($status_response && isset($status_response['result']) && intval($status_response['result']) === 1) {
+            if ($status_response['result'] === 1) {
                 // API ответил корректно - используем только его статус
                 $payment_status = isset($status_response['status']) ? $status_response['status'] : '';
                 $amount_paid = isset($status_response['amountPaid']) ? floatval($status_response['amountPaid']) : 0;
@@ -645,14 +726,17 @@ add_action( 'plugins_loaded', function() {
                 if ($payment_status === 'paid') {
                     // API подтверждает полную оплату
                     if ($order->get_status() !== 'completed' && $order->get_status() !== 'processing') {
-                        $order->payment_complete($data['txhash']);
+                        if ( ! $order->payment_complete($data['txhash']) ) {
+                            status_header( 503 );
+                            exit( 'Cannot record payment' );
+                        }
                         $success_msg = sprintf(
                             'Passimpay: Payment completed (API confirmed status: paid). Total paid: %s %s. Transaction: %s',
                             $amount_paid,
                             $currency,
                             $data['txhash']
                         );
-                        $order->add_order_note($success_msg);
+                        $this->add_payment_note($order, $success_msg);
                         error_log($success_msg);
                     } else {
                         error_log('Passimpay: Order already completed, skipping payment_complete()');
@@ -665,7 +749,7 @@ add_action( 'plugins_loaded', function() {
                         $currency,
                         $data['txhash']
                     );
-                    $order->add_order_note($wait_msg);
+                    $this->add_payment_note($order, $wait_msg);
                     error_log($wait_msg);
                 } else {
                     // Неизвестный статус от API
@@ -676,7 +760,7 @@ add_action( 'plugins_loaded', function() {
                         $currency,
                         $data['txhash']
                     );
-                    $order->add_order_note($unknown_msg);
+                    $this->add_payment_note($order, $unknown_msg);
                     error_log($unknown_msg);
                 }
             } else {
@@ -688,6 +772,19 @@ add_action( 'plugins_loaded', function() {
             
             status_header(200);
             exit('OK');
+        }
+
+        private function add_payment_note( $order, $message ) {
+            global $wpdb;
+            // Повтор доставки не должен дублировать уже записанную заметку.
+            $exists = $wpdb->get_var( $wpdb->prepare(
+                "SELECT comment_ID FROM {$wpdb->comments} WHERE comment_post_ID = %d AND comment_type = 'order_note' AND BINARY comment_content = BINARY %s LIMIT 1",
+                $order->get_id(), $message
+            ) );
+            if ( ! $exists && ! $order->add_order_note( $message ) ) {
+                status_header( 503 );
+                exit( 'Cannot record payment note' );
+            }
         }
 
         public function thankyou_page( $order_id ) {
@@ -712,6 +809,13 @@ add_action( 'plugins_loaded', function() {
                 return;
             }
             
+            // Повторные экземпляры шлюза выводят реквизиты заказа один раз за запрос.
+            static $rendered_orders = array();
+            if ( isset( $rendered_orders[ $order->get_id() ] ) ) {
+                return;
+            }
+            $rendered_orders[ $order->get_id() ] = true;
+
             $qr = 'https://payment.passimpay.io/qr-code/default/' . rawurlencode( $data['address'] );
             ?>
             <div style="display:flex;gap:20px;align-items:flex-start;margin:20px 0;padding:20px;border:2px solid #ddd;border-radius:8px;background:#f9f9f9;">
@@ -719,6 +823,9 @@ add_action( 'plugins_loaded', function() {
                 <div>
                     <h3 style="margin-top:0;">Cryptocurrency Payment Details</h3>
                     <p style="margin:5px 0;"><strong>Payment Address:</strong><br><code style="background:#fff;padding:8px;display:inline-block;margin-top:5px;border-radius:4px;word-break:break-all;"><?php echo esc_html( $data['address'] ); ?></code></p>
+                    <?php if ( isset( $data['destinationTag'] ) ) : ?>
+                    <p style="margin:5px 0;"><strong>Destination Tag:</strong> <code><?php echo esc_html( $data['destinationTag'] ); ?></code></p>
+                    <?php endif; ?>
                     <p style="margin:5px 0;"><strong>Payment System:</strong> <?php echo esc_html( $data['paysys']['name'] ); ?></p>
                     <p style="margin:5px 0;"><strong>Amount:</strong> <?php echo esc_html( wc_format_decimal( $data['amount'], 8 ) ); ?> <?php echo esc_html( $data['paysys']['currency'] ); ?></p>
                     <p style="margin:5px 0;"><strong>Network:</strong> <?php echo esc_html( $data['paysys']['platform'] ); ?></p>
