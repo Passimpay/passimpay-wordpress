@@ -62,7 +62,7 @@ Yes. The plugin includes a Checkout Blocks payment-method integration, and order
 
 This plugin connects to the PassimPay service to retrieve payment currencies, create payment addresses or payment orders, and verify payment status.
 
-PassimPay is a third-party payment processing service. By using this plugin, the merchant and the customer interact with PassimPay's services. PassimPay's Terms of Use are available at https://passimpay.io/terms and its Privacy Policy is available at https://passimpay.io/privacy. Merchants should review these documents before enabling the gateway.
+By using this plugin, the merchant and the customer interact with PassimPay's services. PassimPay's Terms of Use are available at https://passimpay.io/terms and its Privacy Policy is available at https://passimpay.io/privacy. Merchants should review these documents before enabling the gateway.
 
 The plugin sends the following information to PassimPay API endpoints on `api.passimpay.io`:
 
@@ -84,6 +84,18 @@ In address-generation mode, the customer's browser also requests a QR image from
 The plugin does not contain a separate analytics or telemetry integration. PassimPay processes payment information under its own service terms and privacy practices. Merchants should review the current PassimPay terms and privacy information before enabling the gateway.
 
 == Changelog ==
+
+= 2.0.9 =
+* Fixed order modification and order status check
+
+= 2.0.8 =
+* Added caching for the v2/currencies method
+
+= 2.0.7 =
+* Added precision retrieval for each coin
+
+= 2.0.6 =
+* Fixed webhook reception for the H2H method
 
 = 2.0.5 =
 * Initial public release.
